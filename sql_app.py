@@ -1,45 +1,3 @@
-"""
-Streamlit UI for SQL Querying Agents With Tools
-"""
-
-import streamlit as st
-from sql_agents import init_db, set_connection, build_agent, run_query
-
-st.set_page_config(page_title="SQL Query Agent", page_icon="🗄️", layout="wide")
-
-st.markdown("""
-<style>
-    @import url('https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Inter:wght@300;400;600&display=swap');
-    html, body, [class*="css"] { font-family: 'Inter', sans-serif; }
-    .main-title { font-family: 'Space Mono', monospace; font-size: 2rem; font-weight: 700; color: #00E5FF; }
-    .subtitle { color: #90A4AE; font-size: 0.9rem; margin-top: -10px; margin-bottom: 24px; }
-    .node-badge { display: inline-block; padding: 3px 10px; border-radius: 12px;
-        font-size: 0.75rem; font-weight: 600; font-family: 'Space Mono', monospace; margin-bottom: 6px; }
-    .badge-agent { background: #1B5E20; color: #69F0AE; }
-    .badge-tools { background: #4A148C; color: #EA80FC; }
-</style>
-""", unsafe_allow_html=True)
-
-st.markdown('<div class="main-title">SQL Query Agent</div>', unsafe_allow_html=True)
-st.markdown('<div class="subtitle">Ask questions in plain English — the agent writes and runs the SQL</div>', unsafe_allow_html=True)
-st.divider()
-
-with st.sidebar:
-    st.header("Configuration")
-    api_key = st.text_input("OpenAI API Key", type="password", placeholder="sk-...")
-    st.caption("Key is only held in memory for this session.")
-    st.divider()
-    st.header("Database")
-    st.markdown("""
-**Tables:**
-- `Users` — 5 sample users
-- `Orders` — 4 sample orders
-
-**Schema:**
-```
-Users(id, name, email, signup_date)
-Orders(id, user_id, amount, status, order_date)
-```
     """)
     st.divider()
     st.header("Example Questions")
@@ -78,13 +36,27 @@ if run_btn:
         st.error("Please enter a question.")
         st.stop()
 
-    con = init_db()
-    set_connection(con)
-    agent = build_agent(api_key)
-
     st.divider()
-    with st.spinner("Agent is thinking..."):
-        steps, final_answer = run_query(agent, question)
+    try:
+        con = init_db()
+        set_connection(con)
+        agent = build_agent(api_key)
+        with st.spinner("Agent is thinking..."):
+            steps, final_answer = run_query(agent, question)
+    except Exception as e:
+        # LangChain may wrap OpenAI errors in subclasses, so check the whole class family
+        error_names = [c.__name__ for c in type(e).__mro__]
+        if "AuthenticationError" in error_names:
+            st.error("Your OpenAI API key was not accepted. Please check it and try again.")
+        elif "RateLimitError" in error_names:
+            st.error("OpenAI says this key is out of credit or sending too many requests. Please check your OpenAI account.")
+        elif "GraphRecursionError" in error_names:
+            st.error("The agent took too many steps. Please try a simpler question.")
+        elif "APIConnectionError" in error_names or "APITimeoutError" in error_names:
+            st.error("Could not reach OpenAI. Please check your internet connection and try again.")
+        else:
+            st.error(f"Something went wrong: {e}")
+        st.stop()
 
     st.subheader("Final Answer")
     st.success(final_answer)
