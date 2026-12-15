@@ -7,7 +7,7 @@ import sqlite3
 import os
 from typing import TypedDict, Annotated, List
 from langchain_core.tools import tool
-from langchain_core.messages import AnyMessage, HumanMessage
+from langchain_core.messages import AnyMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langgraph.graph import StateGraph, START
 from langgraph.graph.message import add_messages
@@ -44,6 +44,9 @@ def init_db(path: str = "/tmp/shop.db") -> sqlite3.Connection:
         ])
 
     con.commit()
+
+    # Safety: from here on this connection can only read, never change data
+    con.execute("PRAGMA query_only = ON")
     return con
 
 
@@ -71,10 +74,13 @@ def get_schema() -> str:
 
 @tool
 def execute_sql(query: str) -> str:
-    """Execute a SQL query and return the results as a string."""
+    """Execute a single read-only SELECT query and return up to 50 rows."""
+    cleaned = query.strip().rstrip(";").strip()
+    if ";" in cleaned or not cleaned.lower().startswith(("select", "with")):
+        return "Error: only a single read-only SELECT query is allowed."
     try:
-        result = _con.execute(query).fetchall()
-        return str(result)
+        rows = _con.execute(cleaned).fetchmany(50)
+        return str(rows)
     except Exception as e:
         return f"Error: {str(e)}"
 
@@ -87,14 +93,26 @@ class AgentState(TypedDict):
     messages: Annotated[List[AnyMessage], add_messages]
 
 
+SYSTEM_PROMPT = (
+    "You are a helpful SQL assistant for a SQLite database. "
+    "Always call get_schema first. Only run read-only SELECT queries. "
+    "Text values can have capital letters (for example 'Completed' or 'On the way'), "
+    "so before you filter on a text column such as status, check its real values with "
+    "SELECT DISTINCT, or compare with LOWER(). "
+    "Answer in short, plain English."
+)
+
+
 def build_agent(openai_api_key: str):
-    os.environ["OPENAI_API_KEY"] = openai_api_key
-    llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+    # The key goes straight into this session's model object. It is NOT put in
+    # an environment variable, so other visitors of the app can never see it.
+    llm = ChatOpenAI(model="gpt-4o-mini", temperature=0, api_key=openai_api_key)
     tools = [get_schema, execute_sql]
     llm_with_tools = llm.bind_tools(tools)
+    system_message = SystemMessage(content=SYSTEM_PROMPT)
 
     def agent_node(state: AgentState):
-        return {"messages": [llm_with_tools.invoke(state["messages"])]}
+        return {"messages": [llm_with_tools.invoke([system_message] + state["messages"])]}
 
     builder = StateGraph(AgentState)
     builder.add_node("Agent", agent_node)
@@ -108,7 +126,8 @@ def build_agent(openai_api_key: str):
 def run_query(agent, user_question: str):
     inputs = {"messages": [HumanMessage(content=user_question)]}
     steps = []
-    for output in agent.stream(inputs):
+    # recursion_limit stops the agent from looping forever
+    for output in agent.stream(inputs, config={"recursion_limit": 15}):
         for node, value in output.items():
             steps.append((node, value.get("messages", [])))
     final = steps[-1][1][-1].content if steps else "No response."
