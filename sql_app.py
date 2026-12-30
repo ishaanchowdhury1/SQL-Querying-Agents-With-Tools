@@ -2,12 +2,37 @@
 Streamlit UI for SQL Querying Agents With Tools
 """
 
+import tempfile
+from pathlib import Path
+
 import streamlit as st
-from sql_agents import init_db, set_connection, build_agent, run_query
+
+from sql_agents import (
+    SafeDB,
+    build_agent,
+    build_openai_llm,
+    create_sample_db,
+    run_query,
+)
 
 st.set_page_config(page_title="SQL Query Agent", page_icon="🗄️", layout="wide")
 
-st.markdown("""
+
+def get_session_db() -> SafeDB:
+    """Return a per-session SafeDB backed by a temporary copy of the sample DB."""
+    if "db_path" not in st.session_state or not Path(st.session_state["db_path"]).exists():
+        tmp_dir = tempfile.mkdtemp(prefix="sql_agent_")
+        db_path = create_sample_db(Path(tmp_dir) / "shop.db")
+        st.session_state["tmp_dir"] = tmp_dir
+        st.session_state["db_path"] = str(db_path)
+        st.session_state["db"] = SafeDB(db_path)
+    elif "db" not in st.session_state:
+        st.session_state["db"] = SafeDB(st.session_state["db_path"])
+    return st.session_state["db"]
+
+
+st.markdown(
+    """
 <style>
     @import url('https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Inter:wght@300;400;600&display=swap');
     html, body, [class*="css"] { font-family: 'Inter', sans-serif; }
@@ -18,11 +43,18 @@ st.markdown("""
     .badge-agent { background: #1B5E20; color: #69F0AE; }
     .badge-tools { background: #4A148C; color: #EA80FC; }
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
 st.markdown('<div class="main-title">SQL Query Agent</div>', unsafe_allow_html=True)
-st.markdown('<div class="subtitle">Ask questions in plain English — the agent writes and runs the SQL</div>', unsafe_allow_html=True)
+st.markdown(
+    '<div class="subtitle">Ask questions in plain English — the agent writes and runs the SQL</div>',
+    unsafe_allow_html=True,
+)
 st.divider()
+
+db = get_session_db()
 
 with st.sidebar:
     st.header("Configuration")
@@ -30,17 +62,7 @@ with st.sidebar:
     st.caption("Key is only held in memory for this session.")
     st.divider()
     st.header("Database")
-    st.markdown("""
-**Tables:**
-- `Users` — 5 sample users
-- `Orders` — 4 sample orders
-
-**Schema:**
-```
-Users(id, name, email, signup_date)
-Orders(id, user_id, amount, status, order_date)
-```
-    """)
+    st.code(db.schema_text(), language="")
     st.divider()
     st.header("Example Questions")
     examples = [
@@ -80,9 +102,8 @@ if run_btn:
 
     st.divider()
     try:
-        con = init_db()
-        set_connection(con)
-        agent = build_agent(api_key)
+        llm = build_openai_llm(api_key)
+        agent = build_agent(llm, db)
         with st.spinner("Agent is thinking..."):
             steps, final_answer = run_query(agent, question)
     except Exception as e:
@@ -91,7 +112,10 @@ if run_btn:
         if "AuthenticationError" in error_names:
             st.error("Your OpenAI API key was not accepted. Please check it and try again.")
         elif "RateLimitError" in error_names:
-            st.error("OpenAI says this key is out of credit or sending too many requests. Please check your OpenAI account.")
+            st.error(
+                "OpenAI says this key is out of credit or sending too many requests. "
+                "Please check your OpenAI account."
+            )
         elif "GraphRecursionError" in error_names:
             st.error("The agent took too many steps. Please try a simpler question.")
         elif "APIConnectionError" in error_names or "APITimeoutError" in error_names:
