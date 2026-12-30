@@ -11,11 +11,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, List, TypedDict
 
-from langchain_core.messages import AnyMessage, HumanMessage, SystemMessage
+from langchain_core.callbacks import CallbackManagerForLLMRun
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 from langgraph.graph import START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
+from pydantic import ConfigDict
 
 MAX_ROWS = 50
 MAX_QUERY_CHARS = 2000
@@ -435,3 +439,140 @@ def run_query(
             steps.append((node, value.get("messages", [])))
     final = steps[-1][1][-1].content if steps else "No response."
     return steps, final
+
+
+# ---------------------------------------------------------------------------
+# Scripted Demo Mode (No AI Model)
+# ---------------------------------------------------------------------------
+
+DEMO_SQL: dict[str, str] = {
+    "How many users have not placed any orders?": (
+        "SELECT COUNT(*) AS users_without_orders FROM Users "
+        "WHERE id NOT IN (SELECT user_id FROM Orders)"
+    ),
+    "What is the total revenue from completed orders?": (
+        "SELECT SUM(amount) AS completed_revenue FROM Orders "
+        "WHERE status = 'Completed'"
+    ),
+    "Which user has spent the most?": (
+        "SELECT u.name, SUM(o.amount) AS total_spent "
+        "FROM Users u JOIN Orders o ON u.id = o.user_id "
+        "GROUP BY u.id, u.name ORDER BY total_spent DESC LIMIT 1"
+    ),
+    "Show all pending orders with user names.": (
+        "SELECT o.id AS order_id, u.name, o.amount, o.status, o.order_date "
+        "FROM Orders o JOIN Users u ON o.user_id = u.id "
+        "WHERE o.status = 'Pending' ORDER BY o.id"
+    ),
+    "What is the average order amount?": (
+        "SELECT AVG(amount) AS avg_order_amount FROM Orders"
+    ),
+}
+
+DEMO_QUESTIONS: list[str] = list(DEMO_SQL.keys())
+
+_DEMO_SQL_LOOKUP: dict[str, str] = {
+    q.strip().lower(): sql for q, sql in DEMO_SQL.items()
+}
+_DEMO_CANONICAL_LOOKUP: dict[str, str] = {
+    q.strip().lower(): q for q in DEMO_QUESTIONS
+}
+
+
+def _parse_formatted_table(text: str) -> tuple[list[str], list[list[str]]]:
+    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.startswith("(truncated:")]
+    if not lines or lines[0] == "(0 rows)":
+        return [], []
+    cols = [c.strip() for c in lines[0].split(" | ")]
+    if len(lines) == 1 or lines[1] == "(0 rows)":
+        return cols, []
+    rows = [[cell.strip() for cell in ln.split(" | ")] for ln in lines[1:]]
+    return cols, rows
+
+
+def _format_demo_answer(canonical_question: str, tool_output: str) -> str:
+    if tool_output.startswith("Error:"):
+        return f"The query failed: {tool_output}"
+    cols, rows = _parse_formatted_table(tool_output)
+    if not rows:
+        return "No matching rows were found in the sample database."
+    if canonical_question == "How many users have not placed any orders?":
+        count = rows[0][0]
+        return f"{count} users have not placed any orders."
+    if canonical_question == "What is the total revenue from completed orders?":
+        revenue = float(rows[0][0])
+        return f"The total revenue from completed orders is {revenue:,.2f}."
+    if canonical_question == "Which user has spent the most?":
+        name = rows[0][0].strip("'")
+        total = float(rows[0][1])
+        return f"{name} has spent the most, with a total of {total:,.2f}."
+    if canonical_question == "Show all pending orders with user names.":
+        items = []
+        for row in rows:
+            order_id, name, amount, status, order_date = [c.strip("'") for c in row]
+            items.append(
+                f"Order #{order_id} by {name} for {float(amount):,.2f} ({status}, {order_date})"
+            )
+        return "Pending orders: " + "; ".join(items) + "."
+    if canonical_question == "What is the average order amount?":
+        avg = float(rows[0][0])
+        return f"The average order amount is {avg:,.2f}."
+    return f"Result ({', '.join(cols)}): {rows}"
+
+
+class DemoLLM(BaseChatModel):
+    """Scripted offline chat model that runs real SQL for DEMO_QUESTIONS."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    @property
+    def _llm_type(self) -> str:
+        return "demo-scripted-llm"
+
+    def bind_tools(self, tools, **kwargs: Any):
+        return self
+
+    def _generate(
+        self,
+        messages: List[BaseMessage],
+        stop: List[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        human_msgs = [m for m in messages if isinstance(m, HumanMessage)]
+        question = human_msgs[-1].content.strip() if human_msgs else ""
+        key = question.lower()
+
+        if key not in _DEMO_SQL_LOOKUP:
+            choices = "\n".join(f"- {q}" for q in DEMO_QUESTIONS)
+            msg = AIMessage(
+                content=(
+                    "Demo mode uses scripted SQL (no AI model is called) and only "
+                    "handles these example questions:\n" + choices
+                )
+            )
+            return ChatResult(generations=[ChatGeneration(message=msg.model_copy(update={"id": None}))])
+
+        tool_msgs = [m for m in messages if isinstance(m, ToolMessage)]
+        if len(tool_msgs) == 0:
+            msg = AIMessage(
+                content="",
+                tool_calls=[{"name": "get_schema", "args": {}, "id": "demo_schema_1"}],
+            )
+        elif len(tool_msgs) == 1:
+            msg = AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "execute_sql",
+                        "args": {"query": _DEMO_SQL_LOOKUP[key]},
+                        "id": "demo_sql_1",
+                    }
+                ],
+            )
+        else:
+            canonical = _DEMO_CANONICAL_LOOKUP[key]
+            answer = _format_demo_answer(canonical, str(tool_msgs[-1].content))
+            msg = AIMessage(content=answer)
+
+        return ChatResult(generations=[ChatGeneration(message=msg.model_copy(update={"id": None}))])
