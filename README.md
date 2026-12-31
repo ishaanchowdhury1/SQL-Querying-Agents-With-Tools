@@ -2,6 +2,8 @@
 
 ![Tests](https://github.com/ishaanchowdhury1/SQL-Querying-Agents-With-Tools/actions/workflows/tests.yml/badge.svg)
 
+**Live demo:** https://sql-query-agent-tool.streamlit.app/ (Demo mode works without an API key; the app may take a moment to wake up if it has been idle.)
+
 A Streamlit app and LangGraph tool-calling agent that answers plain-English questions over a built-in SQLite sample database. It includes a **Demo mode** (scripted SQL, no API key or AI model needed) and an **OpenAI mode** using your own API key held only in memory for your session.
 
 ## Architecture
