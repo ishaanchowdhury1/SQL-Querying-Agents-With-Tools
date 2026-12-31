@@ -72,9 +72,6 @@ with st.sidebar:
     else:
         st.caption("Scripted demo, no AI model is used.")
     st.divider()
-    st.header("Database")
-    st.code(db.schema_text(), language="")
-    st.divider()
     st.header("Example Questions")
     for ex in DEMO_QUESTIONS:
         if st.button(ex, use_container_width=True):
@@ -83,6 +80,9 @@ with st.sidebar:
 
 if mode == MODE_DEMO:
     st.info("Scripted demo, no AI model is used.")
+
+with st.expander("Database schema"):
+    st.code(db.schema_text(), language="")
 
 st.divider()
 
