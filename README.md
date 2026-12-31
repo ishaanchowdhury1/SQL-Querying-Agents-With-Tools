@@ -1,94 +1,86 @@
 # SQL Querying Agents With Tools
 
-A LangGraph AI agent that answers questions about a SQLite database in plain English. You ask a question, the agent looks at the table layout, writes the SQL, runs it, and explains the result. No SQL knowledge needed.
+![Tests](https://github.com/ishaanchowdhury1/SQL-Querying-Agents-With-Tools/actions/workflows/tests.yml/badge.svg)
 
-**Live demo:** https://sql-query-agent-tool.streamlit.app/
-You need your own OpenAI API key. Paste it in the sidebar. It is used only for your session and is never saved in the code or on disk.
+A Streamlit app and LangGraph tool-calling agent that answers plain-English questions over a built-in SQLite sample database. It includes a **Demo mode** (scripted SQL, no API key or AI model needed) and an **OpenAI mode** using your own API key held only in memory for your session.
 
-## How it works
+## Architecture
 
-```
-User Question
-      │
-      ▼
-   Agent  ◄────►  Tools (get_schema, execute_sql)
-      │
-      ▼
- Final Answer
-```
-
-1. The agent calls `get_schema` to see the tables and columns.
-2. It checks the real values in text columns (for example the exact spelling of `Completed`).
-3. It writes a SQL query and runs it with `execute_sql`.
-4. It answers in short, plain English. You can open "Show agent steps" to see every step.
-
-## Features
-
-- Plain English to SQL with an agent that uses tools
-- Streaming view of the agent's steps
-- Example questions in the sidebar
-- Clear error messages for a wrong key, no credit or no connection
-
-## Safety
-
-- The SQL tool accepts a **single `SELECT` query** and nothing else
-- The database connection is **read-only**, so a bad question cannot change or delete data
-- Each query returns at most 50 rows, and the agent stops after 15 steps
-- The OpenAI key goes straight into your session's model and is not saved anywhere
+Each Streamlit session gets its own temporary copy of the sample SQLite database wrapped in `SafeDB` (read-only enforcement inside SQLite). A LangGraph agent calls `get_schema` and `execute_sql`, and the UI displays the final answer alongside **SQL that ran** and the returned table rows.
 
 ## Run it locally
 
-You need Python 3.10 or newer.
+Requires Python 3.11 or 3.12 (tested locally on Python 3.12.16, and in CI on Python 3.11 and 3.12).
 
 ```bash
 git clone https://github.com/ishaanchowdhury1/SQL-Querying-Agents-With-Tools.git
 cd SQL-Querying-Agents-With-Tools
+python3.12 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 streamlit run sql_app.py
 ```
 
-Open http://localhost:8501 and enter your OpenAI API key in the sidebar.
+1. **Demo mode (default, no API key needed):** Click any of the five example questions in the sidebar. The app labels this clearly as `"Scripted demo, no AI model is used."`, runs the scripted SQL against the real sample SQLite database, and displays the answer, the SQL that ran, and the result table.
+2. **OpenAI mode:** Select `OpenAI (your own key)` in the sidebar and enter your OpenAI API key. The key is passed directly into that session's `ChatOpenAI` instance and is never written to environment variables or disk.
+
+## Tests
+
+The test suite runs offline with no API key and no network access:
+
+```bash
+pip install -r requirements.txt pytest
+pytest -v
+```
+
+Current measured suite: **55 tests passing** (`tests/test_sql_safety.py`, `tests/test_agent.py`, `tests/test_demo_mode.py`, and `tests/test_app.py`).
+
+## Safety
+
+All database restrictions are enforced inside SQLite and LangGraph, not by string/regex filtering on `;`:
+
+- **Read-only open:** `SafeDB` opens each session's database copy via SQLite URI `mode=ro` and also executes `PRAGMA query_only = ON`.
+- **SQLite authorizer callback:** Allows only `SQLITE_SELECT`, `SQLITE_READ`, `SQLITE_FUNCTION`, and `SQLITE_RECURSIVE`. Denies writes, DDL, `ATTACH`/`DETACH`, `PRAGMA`, transactions, `load_extension`, and reads of `sqlite_*` internal tables.
+- **Non-SELECT rejection:** Rejects statements that return no result description (for example bare `REINDEX` on a database without indexes).
+- **Single statement per call:** Enforced by `sqlite3.Connection.execute()`, so multi-statement inputs are refused while semicolons inside string literals (such as `SELECT 'hello; world'`) work.
+- **Time limit:** A SQLite progress handler aborts queries running longer than 3 seconds (including infinite recursive CTEs).
+- **Row and size caps:** Returns at most `MAX_ROWS = 50` rows with column names and a truncation notice when more rows match; caps SQL text at `MAX_QUERY_CHARS = 2000` characters; sets `SQLITE_LIMIT_LENGTH` to `100,000` bytes.
+- **Agent step cap:** LangGraph runs with `recursion_limit = 15`.
+- **Audit trail:** Every `SafeDB.execute()` call appends its SQL, success/error status, columns, rows, row count, truncation flag, and duration to `db.log`, and the UI shows **SQL that ran** and result rows for every answer.
+- **Per-session isolation:** No global database connection is shared across visitors; each session gets its own temporary database copy in `st.session_state`.
 
 ## Sample database
 
-- `Users` (5 rows): `id, name, email, signup_date`
-- `Orders` (4 rows): `id, user_id, amount, status, order_date`. Status is `Pending`, `On the way` or `Completed`.
+- `Users` (5 rows): `id`, `name`, `email`, `signup_date`
+- `Orders` (4 rows): `id`, `user_id` (FK to `Users.id`), `amount`, `status` (`Completed`, `On the way`, `Pending`), `order_date`
 
-Questions to try:
-
-- How many users have not placed any orders?
-- What is the total revenue from completed orders?
-- Which user has spent the most?
-- Show all pending orders with user names.
-- What is the average order amount?
-
-## Tech stack
-
-| Library | Purpose |
-|---------|---------|
-| langgraph | Agent graph and tool loop |
-| langchain-core | Tool definitions |
-| langchain-openai (GPT-4o-mini) | The model |
-| streamlit | Web page |
-
-## Project structure
-
-```
-├── sql_app.py          # Streamlit web page
-├── sql_agents.py       # Agent, tools and database setup
-├── requirements.txt    # Python dependencies
-└── README.md
-```
+`SafeDB.schema_text()` discovers tables, columns with types, foreign keys, and distinct values of low-cardinality text columns dynamically from SQLite metadata.
 
 ## Limitations
 
-- It works on the built-in sample database only, not on your own database yet.
-- Answers come from an AI model, so check the SQL in "Show agent steps" before trusting a number.
-- Each question uses your own OpenAI credit.
+- **SQL quality with a real model has not been measured.** The offline tests verify safety rules, retry plumbing, and scripted demo queries, not real-model accuracy.
+- **Only works on the included sample database.** Connecting or uploading custom databases is not supported.
+- **Demo mode is scripted.** It only answers the five example questions (using real SQL execution against the sample database); arbitrary free-form questions require OpenAI mode and your own API key.
+- Always check the **SQL that ran** panel before trusting an answer generated by an AI model.
+
+## Project structure
+
+```text
+├── sql_app.py                 # Streamlit UI (Demo & OpenAI modes, SQL audit panel)
+├── sql_agents.py              # SafeDB, tools, agent factory, and DemoLLM
+├── requirements.txt           # Python dependencies
+├── tests/
+│   ├── conftest.py            # Offline fixtures and ScriptedLLM
+│   ├── test_sql_safety.py     # Attack queries, caps, timeout, schema discovery
+│   ├── test_agent.py          # Tool loop, SQL error retry, recursion limit
+│   ├── test_demo_mode.py      # Scripted demo SQL verified on sample DB
+│   └── test_app.py            # Streamlit AppTest checks
+└── .github/workflows/tests.yml
+```
 
 ## License
 
-MIT License. See the `LICENSE` file.
+MIT License. See [LICENSE](LICENSE).
 
 ## Author
 
