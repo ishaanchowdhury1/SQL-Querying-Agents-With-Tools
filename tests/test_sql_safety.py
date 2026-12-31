@@ -211,10 +211,11 @@ def test_query_char_length_limit(sample_db: SafeDB) -> None:
 
 
 def test_sqlite_value_length_limit(sample_db: SafeDB) -> None:
-    too_big_val = f"SELECT printf('%0{MAX_VALUE_BYTES + 1}d', 0)"
+    too_big_val = f"SELECT zeroblob({MAX_VALUE_BYTES + 1})"
     result = sample_db.execute(too_big_val)
     assert not result.ok
     assert result.error is not None
+    assert "maximum allowed size" in result.error.lower()
 
 
 def test_empty_query_rejected(sample_db: SafeDB) -> None:
